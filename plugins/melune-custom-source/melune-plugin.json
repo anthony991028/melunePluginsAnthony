@@ -1,7 +1,7 @@
 {
   "protocol": "melune-ext/v1",
   "id": "melune-custom-source",
-  "name": "音源导入",
+  "name": "音源管理",
   "version": "2.0.0",
   "author": "Chen Gong",
   "license": "MIT",

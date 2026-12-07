@@ -1,0 +1,25 @@
+{
+  "protocol": "melune-ext/v1",
+  "id": "melune-smart-unblock",
+  "name": "音源解灰",
+  "version": "1.3.0",
+  "author": "Hayden Xue (@xhd2005)",
+  "license": "MIT",
+  "category": "audio",
+  "icon": "sparkles",
+  "featured": true,
+  "presentation": "sheet",
+  "tagline": "灰歌与试听自动匹配四通道完整高清音源",
+  "description": "遇到版权灰歌或 60 秒试听时，自动并行检索酷我 320k、酷狗同曲异版、JOOX 与 B 站音频并支持单曲锁定。",
+  "entry": "index.js",
+  "sha256": "206cf35cfcd8295d4ca57474e82fe6f55ef63d0789f12052d9cf611bfe2d2ae0",
+  "minAppVersion": "2.5.0",
+  "homepage": "https://github.com/xhd2005/melune-plugins/tree/main/plugins/melune-smart-unblock",
+  "permissions": [
+    "network",
+    "kugou.api",
+    "storage",
+    "audio.resolver",
+    "ui.panel"
+  ]
+}

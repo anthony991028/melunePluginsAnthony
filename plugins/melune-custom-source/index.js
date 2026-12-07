@@ -64,7 +64,9 @@ module.exports = defineMelunePlugin({
     }
     function parseQuality(raw) {
       const v = String(raw == null ? '' : raw).toLowerCase();
-      if (/flac|hires|hi-res|lossless|sq|999/.test(v)) return 'flac';
+      if (/hires|hi-res|flac24bit|atmos|master|flac|lossless|sq|999/.test(v)) {
+        return /hires|hi-res|flac24bit|atmos|master/.test(v) ? 'high' : 'flac';
+      }
       if (/high|hq|320|exhigh/.test(v)) return '320';
       if (/128|128k/.test(v)) return '128';
       return '320';
@@ -199,14 +201,70 @@ module.exports = defineMelunePlugin({
     }
 
     // ================= LX SCRIPT RUNTIME =================
-    function base64Encode(str) {
-      try {
-        if (typeof btoa === 'function') return btoa(unescape(encodeURIComponent(str)));
-      } catch { /* fall through */ }
-      const bytes = new TextEncoder().encode(str);
-      let bin = '';
-      for (const b of bytes) bin += String.fromCharCode(b);
-      return btoa(bin);
+    // LX scripts assume Node-style Buffer semantics. In particular helloworld builds its
+    // X-Token with `from(JSON.stringify(payload), 'utf-8')` then `bufToString(buf, 'base64')`.
+    // The old shim returned the raw JSON for that call, so every platform API was rejected.
+    const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    function bytesToBase64(bytes) {
+      let out = '';
+      for (let i = 0; i < bytes.length; i += 3) {
+        const b0 = bytes[i];
+        const b1 = bytes[i + 1];
+        const b2 = bytes[i + 2];
+        out += B64_CHARS[b0 >> 2];
+        out += B64_CHARS[((b0 & 3) << 4) | ((b1 == null ? 0 : b1) >> 4)];
+        out += b1 == null ? '=' : B64_CHARS[((b1 & 15) << 2) | ((b2 == null ? 0 : b2) >> 6)];
+        out += b2 == null ? '=' : B64_CHARS[b2 & 63];
+      }
+      return out;
+    }
+    function base64ToBytes(str) {
+      const clean = String(str == null ? '' : str)
+        .replace(/[\r\n\s]/g, '')
+        .replace(/-/g, '+')
+        .replace(/_/g, '/');
+      const out = [];
+      for (let i = 0; i < clean.length; i += 4) {
+        const c0 = B64_CHARS.indexOf(clean[i]);
+        const c1 = B64_CHARS.indexOf(clean[i + 1]);
+        if (c0 < 0 || c1 < 0) break;
+        out.push((c0 << 2) | (c1 >> 4));
+        const c2 = B64_CHARS.indexOf(clean[i + 2]);
+        const c3 = B64_CHARS.indexOf(clean[i + 3]);
+        if (c2 >= 0) out.push(((c1 & 15) << 4) | (c2 >> 2));
+        if (c3 >= 0) out.push(((c2 & 3) << 6) | c3);
+      }
+      return Uint8Array.from(out);
+    }
+    function toBytes(value, encoding) {
+      if (value instanceof Uint8Array) return new Uint8Array(value);
+      if (Array.isArray(value)) return Uint8Array.from(value);
+      if (value && typeof value === 'object' && value._bytes instanceof Uint8Array) return new Uint8Array(value._bytes);
+      const enc = String(encoding || 'utf8').toLowerCase();
+      if (enc === 'base64' || enc === 'base64url') {
+        try { return base64ToBytes(value); } catch { /* fall through */ }
+      }
+      return new TextEncoder().encode(String(value == null ? '' : value));
+    }
+    function bufferFrom(value, encoding) {
+      const bytes = toBytes(value, encoding);
+      return {
+        _bytes: bytes,
+        length: bytes.length,
+        toString(enc) {
+          const e = String(enc || 'utf8').toLowerCase();
+          if (e === 'base64') return bytesToBase64(bytes);
+          if (e === 'base64url') return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+          if (e === 'hex') return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+          try { return new TextDecoder().decode(bytes); } catch { return String(value == null ? '' : value); }
+        },
+      };
+    }
+    function bufferToString(buf, encoding) {
+      if (buf == null) return '';
+      if (buf._bytes instanceof Uint8Array) return bufferFrom(buf._bytes).toString(encoding);
+      if (typeof buf.toString === 'function') return buf.toString(encoding);
+      return String(buf);
     }
 
     function runLxScript(code, scriptId) {
@@ -248,12 +306,9 @@ module.exports = defineMelunePlugin({
         },
         utils: {
           buffer: {
-            from: (str, enc) => ({ toString: () => base64Encode(String(str)), _raw: str, _enc: enc }),
-            bufToString: (buf) => {
-              if (!buf) return '';
-              if (buf._raw != null) return String(buf._raw);
-              try { return decodeURIComponent(escape(atob(String(buf)))); } catch { return String(buf); }
-            },
+            from: bufferFrom,
+            bufToString: bufferToString,
+            byteLength: (str, enc) => toBytes(str, enc).length,
           },
         },
         env: { platform: 'android', version: '1.0.0' },
@@ -300,17 +355,21 @@ module.exports = defineMelunePlugin({
         duration: song.duration || 0,
       };
       if (source === 'kg') {
+        // KuGou ID family is only valid on the `kg` platform. Preserve every variant
+        // because helloworld's idField list differs between its APIs.
         info.hash = song.hash || '';
         info.mixSongId = song.mixSongId || '';
-        info.songmid = song.hash || '';
-        info.rid = song.hash || '';
-        info.id = song.id || song.hash || '';
+        info.songmid = song.songmid || info.hash;
+        info.rid = song.rid || info.hash;
+        info.id = song.id || info.hash;
+        info.songId = song.songId || song.id || '';
       }
       return info;
     }
 
     function qualityToLx(quality) {
-      if (quality === 'flac' || quality === 'high') return 'flac';
+      if (quality === 'high') return 'hires';
+      if (quality === 'flac') return 'flac';
       if (quality === '128') return '128k';
       return '320k';
     }
@@ -360,8 +419,9 @@ module.exports = defineMelunePlugin({
           return { url, quality: parseQuality(q), sourceTag: `音源管理 · ${meta.name || source}` };
         } catch (e) {
           const msg = e && e.message ? e.message : String(e);
+          const detail = String(msg).replace(/\s+/g, ' ').slice(0, 90);
           ctx.log('warn', `LX ${script.name}/${source} 解析失败: ${msg}`);
-          notes.push(`${source}:${String(msg).slice(0, 40)}`);
+          notes.push(`${source}:${detail}`);
         }
       }
       if (onlySource) lastDiag = `${onlySource} 失败：${notes.join(' / ') || '无返回'}`;
@@ -528,13 +588,21 @@ module.exports = defineMelunePlugin({
             const m = rt.sources[k] || {};
             return (Array.isArray(m.qualitys) && m.qualitys.length) || (m.actions || []).includes('musicUrl');
           });
+          const identity = {
+            hash: song.hash || '', mixSongId: song.mixSongId || 0,
+            id: song.id || '', songmid: song.songmid || '', rid: song.rid || '',
+            songId: song.songId || song.id || '',
+          };
           for (const plat of plats) {
             const meta = rt.sources[plat] || {};
             merged.push({
               id: `lx:${script.id}:${plat}`,
               channel: 'external', channelLabel: `音源管理 · ${meta.name || plat}`,
               provider: 'custom', sourcePlatform: `lx:${script.id}:${plat}`,
-              externalId: '', title: song.title || '', artist: song.artist || '',
+              // Carry the original KuGou identity in externalId so a candidate tap can
+              // reconstruct the exact song. The sheet used to receive an empty object.
+              externalId: JSON.stringify(identity), hash: identity.hash || undefined,
+              title: song.title || '', artist: song.artist || '',
               album: song.album || '', duration: song.duration || 0,
               quality: '320', score: 0.85,
             });
@@ -559,12 +627,33 @@ module.exports = defineMelunePlugin({
           const plat = parts[2];
           const script = lxScripts.find((s) => s.id === scriptId && s.enabled);
           if (!script) return null;
+          let identity = {};
+          try { identity = JSON.parse(String(cand.externalId || '{}')) || {}; } catch { identity = {}; }
           const song = {
-            title: cand.title, artist: cand.artist, album: cand.album,
+            title: cand.title || '', artist: cand.artist || '', album: cand.album || '',
             duration: expectedDurationSec || cand.duration || 0,
-            hash: cand.hash || '', mixSongId: 0, id: '',
+            hash: identity.hash || cand.hash || '',
+            mixSongId: identity.mixSongId || 0,
+            id: identity.id || '',
+            songmid: identity.songmid || '',
+            rid: identity.rid || '',
+            songId: identity.songId || identity.id || '',
           };
-          const res = await lxResolve(script, song, quality, plat);
+          let res = await lxResolve(script, song, quality, plat);
+          if (!res) {
+            // A single platform can be temporarily dead. Keep the UX useful by trying
+            // the remaining platforms of the same imported script before giving up.
+            const rt = ensureRuntime(script);
+            const others = Object.keys(rt.sources || {}).filter((key) => {
+              if (key === plat || key === 'local') return false;
+              const meta = rt.sources[key] || {};
+              return (Array.isArray(meta.qualitys) && meta.qualitys.length) || (meta.actions || []).includes('musicUrl');
+            });
+            for (const other of others) {
+              res = await lxResolve(script, song, quality, other);
+              if (res) break;
+            }
+          }
           ctx.ui.refreshPanel();
           return res;
         }

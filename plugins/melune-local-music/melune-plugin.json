@@ -1,0 +1,28 @@
+{
+  "protocol": "melune-ext/v1",
+  "id": "melune-local-music",
+  "name": "本地音乐",
+  "version": "2.5.0",
+  "author": "Hayden Xue (@xhd2005)",
+  "license": "MIT",
+  "category": "utility",
+  "icon": "music",
+  "featured": true,
+  "presentation": "page",
+  "entrySurface": "library",
+  "tagline": "本机离线无损播放 · 自动读取内嵌专辑封面 · 文件管理器选目录",
+  "description": "支持调起 Android 系统文件管理器（SAF）直接选取本机音乐目录，与 MediaStore 混合去重扫描无损音频；原生提取并缓存 FLAC/MP3/M4A 内嵌专辑封面，自动避开录音，按需静默补全歌词与缺失封面。",
+  "entry": "index.js",
+  "sha256": "21dd97eb10fb14187a6d7d70f4ae587c059512cd5ae222b254a33919a7128e8e",
+  "minAppVersion": "2.7.2-beta.2",
+  "homepage": "https://github.com/xhd2005/melune-plugins/tree/main/plugins/melune-local-music",
+  "permissions": [
+    "storage",
+    "kugou.api",
+    "ui.panel"
+  ],
+  "hostPermissions": [
+    "media.local",
+    "player.control"
+  ]
+}

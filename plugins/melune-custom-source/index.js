@@ -21,6 +21,7 @@ module.exports = defineMelunePlugin({
     let pinnedMap = {};
     let phase = 'idle';
     let testResult = '';
+    let lastDiag = '';
     const lxRuntimes = new Map(); // scriptId -> { code, handler, sources }
 
     // ---------- persistence ----------
@@ -169,18 +170,32 @@ module.exports = defineMelunePlugin({
       }
       return Number((titleScore * 0.55 + artistScore * 0.3 + durScore * 0.15).toFixed(3));
     }
+    // Soft reachability check: only reject URLs that are clearly an error page or a
+    // hard HTTP failure. Network timeouts / CDN quirks are tolerated — the player will
+    // report a real failure if the URL is genuinely bad. Over-strict checks here used to
+    // kill valid audio URLs (missing Range support, unusual content-type).
     async function verifyReachable(url, headers = {}) {
       if (!prefs.verifyUrl || !isSafeUrl(url)) return true;
       try {
         const res = await ctx.http.request({
           method: 'GET', url,
-          headers: { 'User-Agent': MOBILE_UA, Range: 'bytes=0-1', ...headers },
-          responseType: 'base64', connectTimeoutMs: 2500, readTimeoutMs: 2800, followRedirects: true,
+          headers: { 'User-Agent': MOBILE_UA, Range: 'bytes=0-1023', ...headers },
+          responseType: 'base64', connectTimeoutMs: 3000, readTimeoutMs: 3500, followRedirects: true,
         });
-        if (res.status !== 200 && res.status !== 206) return false;
+        const status = Number(res && res.status || 0);
+        // Accept any 2xx (200/206/416-from-Range are all fine); reject only hard failures.
+        if (status >= 400) return false;
         const ct = String((res.headers && res.headers['content-type']) || '').toLowerCase();
-        return !ct.includes('text/html') && !ct.includes('application/json') && !ct.includes('text/plain');
-      } catch { return false; }
+        const looksLikeErrorPage = /text\/html|application\/json|text\/plain/.test(ct)
+          && !/audio|video|octet-stream|mpeg|mp4|flac|wav/.test(ct);
+        if (looksLikeErrorPage) {
+          const body = String(res.body || '');
+          if (/\{|\"code\"|<html|错误|失败|error/i.test(body.slice(0, 200))) return false;
+        }
+        return true;
+      } catch {
+        return true; // tolerate network noise; let the player decide
+      }
     }
 
     // ================= LX SCRIPT RUNTIME =================
@@ -273,14 +288,25 @@ module.exports = defineMelunePlugin({
       return rt;
     }
 
-    function songToLxMusicInfo(song) {
-      return {
+    // Build an LX musicInfo for a SPECIFIC source platform.
+    // Key rule: a KuGou hash is a valid ID only for the `kg` platform. Other platforms
+    // (tx/wy/kw/mg) need their OWN ids which melune does not have — so we must NOT fill
+    // hash into their id fields. Leaving ids empty lets helloworld-style scripts fall back
+    // to their `{keyword}` APIs (search by song name), which actually work.
+    function songToLxMusicInfo(song, source) {
+      const info = {
         name: song.title || '', songname: song.title || '', title: song.title || '',
         artist: song.artist || '', singer: song.artist || '', album: song.album || '',
-        hash: song.hash || '', mixSongId: song.mixSongId || '',
-        songmid: song.hash || '', rid: song.hash || '',
-        id: song.id || song.hash || '', duration: song.duration || 0,
+        duration: song.duration || 0,
       };
+      if (source === 'kg') {
+        info.hash = song.hash || '';
+        info.mixSongId = song.mixSongId || '';
+        info.songmid = song.hash || '';
+        info.rid = song.hash || '';
+        info.id = song.id || song.hash || '';
+      }
+      return info;
     }
 
     function qualityToLx(quality) {
@@ -289,41 +315,57 @@ module.exports = defineMelunePlugin({
       return '320k';
     }
 
-    async function lxResolve(script, song, quality) {
+    // Resolve a playable URL via an LX script. If `onlySource` is set, try just that
+    // platform (used when the user taps a specific candidate in the source sheet).
+    async function lxResolve(script, song, quality, onlySource) {
       const rt = ensureRuntime(script);
       if (!rt.handler) return null;
       const available = rt.sources || {};
-      const candidates = [];
-      for (const key of Object.keys(available)) {
-        if (key === 'local') continue;
-        const meta = available[key] || {};
-        const qualities = Array.isArray(meta.qualitys) ? meta.qualitys : [];
-        if (!qualities.length) continue;
-        candidates.push(key);
+      let candidates = onlySource ? [onlySource] : [];
+      if (!onlySource) {
+        for (const key of Object.keys(available)) {
+          if (key === 'local') continue;
+          const meta = available[key] || {};
+          const qualities = Array.isArray(meta.qualitys) ? meta.qualitys : [];
+          if (!qualities.length && !(meta.actions || []).includes('musicUrl')) continue;
+          candidates.push(key);
+        }
+        // kg first: KuGou hash is a real ID there, so it has the best hit rate.
+        candidates.sort((a, b) => (a === 'kg' ? -1 : b === 'kg' ? 1 : 0));
       }
-      candidates.sort((a, b) => (a === 'kg' ? -1 : b === 'kg' ? 1 : 0));
 
       const lxQuality = qualityToLx(quality);
-      const musicInfo = songToLxMusicInfo(song);
+      const notes = [];
       for (const source of candidates) {
         const meta = available[source] || {};
-        let q = lxQuality;
-        if (!meta.qualitys.includes(q)) {
-          q = meta.qualitys.includes('320k') ? '320k' : meta.qualitys[0];
-        }
+        const qList = Array.isArray(meta.qualitys) && meta.qualitys.length ? meta.qualitys : [lxQuality];
+        const q = qList.includes(lxQuality) ? lxQuality : (qList.includes('320k') ? '320k' : qList[0]);
         if (!q) continue;
+        // Per-source musicInfo: only kg receives the KuGou hash as an ID.
+        const musicInfo = songToLxMusicInfo(song, source);
         try {
           const result = await rt.handler({
             source, action: 'musicUrl', info: { type: q, musicInfo },
           });
           const url = typeof result === 'string' ? result.trim() : extractUrls(result)[0];
-          if (!isSafeUrl(url)) continue;
-          if (!(await verifyReachable(url))) continue;
-          return { url, quality: parseQuality(q), sourceTag: `LX · ${meta.name || source}` };
+          if (!isSafeUrl(url)) {
+            notes.push(`${source}:无地址`);
+            continue;
+          }
+          if (!(await verifyReachable(url))) {
+            notes.push(`${source}:验活失败`);
+            continue;
+          }
+          lastDiag = `成功：${script.name} / ${meta.name || source} / ${q}`;
+          return { url, quality: parseQuality(q), sourceTag: `音源管理 · ${meta.name || source}` };
         } catch (e) {
-          ctx.log('warn', `LX ${script.name}/${source} 解析失败: ${e && e.message ? e.message : String(e)}`);
+          const msg = e && e.message ? e.message : String(e);
+          ctx.log('warn', `LX ${script.name}/${source} 解析失败: ${msg}`);
+          notes.push(`${source}:${String(msg).slice(0, 40)}`);
         }
       }
+      if (onlySource) lastDiag = `${onlySource} 失败：${notes.join(' / ') || '无返回'}`;
+      else if (notes.length) lastDiag = `全部失败：${notes.slice(0, 4).join(' / ')}`;
       return null;
     }
 
@@ -475,16 +517,56 @@ module.exports = defineMelunePlugin({
       },
       async searchCandidates(song, quality) {
         const merged = [];
+        // LX scripts: emit one candidate per platform. The candidate carries the script id
+        // and platform in sourcePlatform, so resolveCandidate can call the exact handler.
+        // URL is resolved lazily on tap (via resolveCandidate) to avoid stalling the sheet.
+        for (const script of lxScripts.filter((s) => s.enabled)) {
+          const rt = ensureRuntime(script);
+          if (!rt.handler) continue;
+          const plats = Object.keys(rt.sources || {}).filter((k) => {
+            if (k === 'local') return false;
+            const m = rt.sources[k] || {};
+            return (Array.isArray(m.qualitys) && m.qualitys.length) || (m.actions || []).includes('musicUrl');
+          });
+          for (const plat of plats) {
+            const meta = rt.sources[plat] || {};
+            merged.push({
+              id: `lx:${script.id}:${plat}`,
+              channel: 'external', channelLabel: `音源管理 · ${meta.name || plat}`,
+              provider: 'custom', sourcePlatform: `lx:${script.id}:${plat}`,
+              externalId: '', title: song.title || '', artist: song.artist || '',
+              album: song.album || '', duration: song.duration || 0,
+              quality: '320', score: 0.85,
+            });
+          }
+        }
         const activeSources = sources.filter((s) => s.enabled && s.search && (s.search.passthrough || s.search.url));
         if (activeSources.length) {
           const settled = await Promise.allSettled(activeSources.map((s) => searchWithSource(s, song, quality)));
           for (const s of settled) if (s.status === 'fulfilled' && Array.isArray(s.value)) merged.push(...s.value);
         }
-        return merged.sort((a, b) => b.score - a.score).slice(0, prefs.maxCandidates || 8);
+        return merged.sort((a, b) => b.score - a.score).slice(0, prefs.maxCandidates || 16);
       },
       async resolveCandidate(cand, quality, expectedDurationSec) {
         if (cand.url && isSafeUrl(cand.url)) {
           return { url: cand.url, quality: cand.quality || '320', headers: cand.headers, sourceTag: `扩展 · ${cand.channelLabel || '自定义'}` };
+        }
+        // LX candidate: sourcePlatform = "lx:<scriptId>:<platform>"
+        const sp = String(cand.sourcePlatform || '');
+        if (sp.startsWith('lx:')) {
+          const parts = sp.split(':');
+          const scriptId = parts[1];
+          const plat = parts[2];
+          const script = lxScripts.find((s) => s.id === scriptId && s.enabled);
+          if (!script) return null;
+          const song = {
+            title: cand.title, artist: cand.artist, album: cand.album,
+            duration: expectedDurationSec || cand.duration || 0,
+            hash: cand.hash || '', mixSongId: 0, id: '',
+          };
+          const res = await lxResolve(script, song, quality, plat);
+          ctx.ui.refreshPanel();
+          return res;
         }
         return resolveWithSource(cand, quality, expectedDurationSec);
       },
@@ -622,8 +704,8 @@ module.exports = defineMelunePlugin({
             multiline: true, rows: 5, submitLabel: '导入源码', action: 'import_lx_code',
           },
           {
-            type: 'text-input', id: 'testQuery', label: '连通性测试关键词',
-            placeholder: '例如：周杰伦 晴天', value: '', submitLabel: '测试检索', action: 'test_search',
+            type: 'text-input', id: 'testQuery', label: '连通性测试（歌名 或 歌手 歌名）',
+            placeholder: '例如：银河快递 异心引力', value: '', submitLabel: '测试换源', action: 'test_search',
           },
           {
             type: 'collapsible', id: 'legacy_import', title: '高级：JSON 配置导入',
@@ -635,6 +717,14 @@ module.exports = defineMelunePlugin({
           },
         ];
         if (testResult) importBlocks.push({ type: 'notice', tone: 'info', text: testResult });
+        if (lastDiag) {
+          importBlocks.push({
+            type: 'notice',
+            tone: /^成功/.test(lastDiag) ? 'success' : 'warning',
+            title: '最近一次换源诊断',
+            text: lastDiag,
+          });
+        }
 
         const pinCount = Object.keys(pinnedMap).length;
         if (pinCount) {
@@ -735,23 +825,30 @@ module.exports = defineMelunePlugin({
           await ctx.storage.set(SOURCES_KEY, sources);
           ctx.ui.toast(`已导入 ${added} 个 JSON 音源${skipped ? `，跳过 ${skipped} 个无效` : ''}`);
         } else if (action === 'test_search' && value) {
-          phase = 'testing'; testResult = '正在测试…'; ctx.ui.refreshPanel();
+          phase = 'testing'; testResult = '正在测试（可能需要 10–30 秒）…'; ctx.ui.refreshPanel();
           const lines = [];
+          // Split keyword into title / artist when written as "歌手 歌名" or "歌名 歌手".
+          const parts = value.split(/\s+/).filter(Boolean);
+          const probeSong = { title: parts[parts.length - 1] || value, artist: parts.length > 1 ? parts[0] : '', album: '', duration: 0, hash: '', mixSongId: 0, id: '' };
           for (const script of lxScripts.filter((s) => s.enabled)) {
             try {
               const rt = ensureRuntime(script);
               const plats = Object.keys(rt.sources || {}).filter((k) => k !== 'local');
-              lines.push(`${script.name}：已加载 ${plats.length} 个平台${rt.handler ? '，可解析' : '，未注册处理器'}`);
-            } catch { lines.push(`${script.name}：加载失败`); }
+              if (!rt.handler) { lines.push(`${script.name}：未注册处理器`); continue; }
+              // Actually try to resolve a URL, testing the keyword fallback path.
+              const res = await lxResolve(script, probeSong, '320');
+              if (res) lines.push(`${script.name}：✓ ${res.sourceTag}`);
+              else lines.push(`${script.name}：✗ ${lastDiag.replace(/^.*?失败[：:]?/, '').slice(0, 60)}`);
+            } catch (e) { lines.push(`${script.name}：测试异常 ${String(e && e.message || e).slice(0, 30)}`); }
           }
           for (const s of sources.filter((x) => x.enabled)) {
             try {
-              const c = await searchWithSource(s, { title: value, artist: '', album: '', duration: 0, hash: '', mixSongId: 0, id: '' }, '320');
+              const c = await searchWithSource(s, probeSong, '320');
               lines.push(`${s.name}：命中 ${c.length} 首`);
             } catch { lines.push(`${s.name}：测试失败`); }
           }
           testResult = lines.length ? lines.join('；') : '没有已启用的音源可测试';
-          phase = 'idle'; ctx.ui.toast('测试完成');
+          phase = 'idle'; ctx.ui.refreshPanel(); ctx.ui.toast('测试完成');
         } else if (action === 'clear_pins') {
           pinnedMap = {};
           await ctx.storage.set(PINNED_KEY, pinnedMap);

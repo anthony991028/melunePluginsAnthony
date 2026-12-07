@@ -17,7 +17,7 @@ module.exports = defineMelunePlugin({
 
     let lxScripts = [];       // [{ id, name, version, code, sources, enabled, url }]
     let sources = [];         // v1 JSON configs
-    let prefs = { autoFallback: true, preferCustom: true, maxCandidates: 8, verifyUrl: true };
+    let prefs = { autoFallback: true, preferCustom: true, maxCandidates: 8, verifyUrl: true, onlyNetease: true };
     let pinnedMap = {};
     let phase = 'idle';
     let testResult = '';
@@ -451,21 +451,31 @@ module.exports = defineMelunePlugin({
       return '320k';
     }
 
+    // “仅网易云”开关：多平台 LX 脚本（如 helloworld）里只放行 wy。
+    // 候选面板、自动选源、失败兜底都走这里，酷狗/QQ/酷我/咪咕等一律不出现。
+    // 关闭开关即可恢复脚本声明的全部平台。
+    function allowedLxPlatforms(meta) {
+      const keys = Object.keys(meta || {}).filter((k) => {
+        if (k === 'local') return false;
+        const m = meta[k] || {};
+        return (Array.isArray(m.qualitys) && m.qualitys.length) || (m.actions || []).includes('musicUrl');
+      });
+      return prefs.onlyNetease ? keys.filter((k) => k === 'wy') : keys;
+    }
+
     // Resolve a playable URL via an LX script. If `onlySource` is set, try just that
     // platform (used when the user taps a specific candidate in the source sheet).
     async function lxResolve(script, song, quality, onlySource) {
       const rt = ensureRuntime(script);
       if (!rt.handler) return null;
       const available = rt.sources || {};
-      let candidates = onlySource ? [onlySource] : [];
+      // “仅网易云”模式下拦截一切非 wy 调用（含历史候选、自动选源、灰曲兜底）。
+      if (prefs.onlyNetease && onlySource && onlySource !== 'wy') {
+        lastDiag = `${onlySource} 已禁用：当前仅启用网易云`;
+        return null;
+      }
+      const candidates = onlySource ? [onlySource] : allowedLxPlatforms(available);
       if (!onlySource) {
-        for (const key of Object.keys(available)) {
-          if (key === 'local') continue;
-          const meta = available[key] || {};
-          const qualities = Array.isArray(meta.qualitys) ? meta.qualitys : [];
-          if (!qualities.length && !(meta.actions || []).includes('musicUrl')) continue;
-          candidates.push(key);
-        }
         // kg first: KuGou hash is a real ID there, so it has the best hit rate.
         candidates.sort((a, b) => (a === 'kg' ? -1 : b === 'kg' ? 1 : 0));
       }
@@ -678,11 +688,9 @@ module.exports = defineMelunePlugin({
         for (const script of lxScripts.filter((s) => s.enabled)) {
           const rt = ensureRuntime(script);
           if (!rt.handler) continue;
-          const plats = Object.keys(rt.sources || {}).filter((k) => {
-            if (k === 'local') return false;
-            const m = rt.sources[k] || {};
-            return (Array.isArray(m.qualitys) && m.qualitys.length) || (m.actions || []).includes('musicUrl');
-          });
+          const plats = allowedLxPlatforms(rt.sources);
+          // 仅网易云模式下，不含 wy 的脚本整体跳过，候选面板不会再看到它。
+          if (!plats.length && prefs.onlyNetease) continue;
           const identity = {
             hash: song.hash || '', mixSongId: song.mixSongId || 0,
             id: song.id || '', songmid: song.songmid || '', rid: song.rid || '',
@@ -697,11 +705,14 @@ module.exports = defineMelunePlugin({
             quality: '320',
           };
           // Explicit auto candidate: the ONLY option allowed to try multiple platforms.
-          merged.push({
-            ...common,
-            id: `lx:${script.id}:auto`, channelLabel: '音源管理 · 自动选源',
-            sourcePlatform: `lx:${script.id}:auto`, score: 0.9,
-          });
+          // 仅网易云模式下不生成，因为它会跨平台尝试已禁用的音源。
+          if (!prefs.onlyNetease) {
+            merged.push({
+              ...common,
+              id: `lx:${script.id}:auto`, channelLabel: '音源管理 · 自动选源',
+              sourcePlatform: `lx:${script.id}:auto`, score: 0.9,
+            });
+          }
           for (const plat of plats) {
             const meta = rt.sources[plat] || {};
             merged.push({
@@ -732,6 +743,13 @@ module.exports = defineMelunePlugin({
           const plat = parts[2];
           const script = lxScripts.find((s) => s.id === scriptId && s.enabled);
           if (!script) return null;
+          // 历史锁定/旧候选里若还带着被禁平台，直接拒绝，避免绕过开关。
+          if (prefs.onlyNetease && plat !== 'wy') {
+            lastDiag = `${plat} 已禁用：当前仅启用网易云`;
+            ctx.ui.toast('当前仅启用网易云，其他平台已禁用');
+            ctx.ui.refreshPanel();
+            return null;
+          }
           let identity = {};
           try { identity = JSON.parse(String(cand.externalId || '{}')) || {}; } catch { identity = {}; }
           const song = {
@@ -828,8 +846,15 @@ module.exports = defineMelunePlugin({
       render() {
         const controlBlocks = [
           {
-            type: 'notice', tone: 'info', title: '音源管理',
-            text: '导入 LX Music 风格脚本（.js）直接作为音源使用。候选里点具体平台只走该平台；需要跨平台尝试时点「自动选源」。本插件只接管播放地址。',
+            type: 'notice', tone: prefs.onlyNetease ? 'success' : 'info', title: '音源管理',
+            text: prefs.onlyNetease
+              ? '当前为「仅网易云」模式：helloworld 等脚本里的酷狗/QQ/酷我/咪咕平台全部禁用，候选只显示网易云。关闭下方开关可恢复全部平台。本插件只接管播放地址。'
+              : '导入 LX Music 风格脚本（.js）直接作为音源使用。候选里点具体平台只走该平台；需要跨平台尝试时点「自动选源」。本插件只接管播放地址。',
+          },
+          {
+            type: 'toggle', id: 'toggle_only_netease', label: '仅启用网易云（禁用其他平台）',
+            sub: '开启后只走 helloworld 的 wy 平台，酷狗/QQ/酷我/咪咕全部 ban 掉；关闭恢复全平台',
+            value: Boolean(prefs.onlyNetease), action: 'toggle_only_netease',
           },
           {
             type: 'toggle', id: 'toggle_prefer', label: '音源优先（导入源先用）',
@@ -937,7 +962,22 @@ module.exports = defineMelunePlugin({
 
       async onAction(action, payload) {
         const value = payload && typeof payload.value === 'string' ? payload.value.trim() : '';
-        if (action === 'toggle_prefer') {
+        if (action === 'toggle_only_netease') {
+          prefs = { ...prefs, onlyNetease: !prefs.onlyNetease };
+          if (prefs.onlyNetease) {
+            // 清掉历史锁定里非 wy 的 LX 候选，防止旧锁定绕过开关继续走咪咕等平台。
+            const before = Object.keys(pinnedMap).length;
+            for (const key of Object.keys(pinnedMap)) {
+              const sp = String((pinnedMap[key] || {}).sourcePlatform || '');
+              if (/^lx:/.test(sp) && !/^lx:[^:]+:wy$/.test(sp)) delete pinnedMap[key];
+            }
+            resolveMetaById.clear();
+            if (Object.keys(pinnedMap).length !== before) await ctx.storage.set(PINNED_KEY, pinnedMap);
+          }
+          await ctx.storage.set(PREFS_KEY, prefs);
+          ctx.ui.toast(prefs.onlyNetease ? '已设为仅网易云，其他平台已禁用' : '已恢复全部平台');
+          ctx.ui.refreshPanel();
+        } else if (action === 'toggle_prefer') {
           prefs = { ...prefs, preferCustom: !prefs.preferCustom };
           await ctx.storage.set(PREFS_KEY, prefs);
           ctx.ui.toast(prefs.preferCustom ? '已开启音源优先' : '已关闭音源优先（仅灰曲换源）');
@@ -1024,8 +1064,9 @@ module.exports = defineMelunePlugin({
           for (const script of lxScripts.filter((s) => s.enabled)) {
             try {
               const rt = ensureRuntime(script);
-              const plats = Object.keys(rt.sources || {}).filter((k) => k !== 'local');
+              const plats = allowedLxPlatforms(rt.sources);
               if (!rt.handler) { lines.push(`${script.name}：未注册处理器`); continue; }
+              if (!plats.length) { lines.push(`${script.name}：无可用平台（仅网易云模式下该脚本不含 wy）`); continue; }
               // Actually try to resolve a URL, testing the keyword fallback path.
               const res = await lxResolve(script, probeSong, '320');
               if (res) lines.push(`${script.name}：✓ ${res.sourceTag}`);

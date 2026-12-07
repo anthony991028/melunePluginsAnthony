@@ -352,6 +352,9 @@ module.exports = defineMelunePlugin({
     // title (+ artist) and cache it, then inject it into the LX musicInfo for `wy`.
     // This is what makes "点网易云" actually play the correct track instead of falling
     // back to the咪咕 keyword search (which returns DJ/cover versions).
+    // Fallback: the suggest endpoint fails for punctuation-heavy SHORT titles (e.g.
+    // "G.T.R." returns unrelated songs), while the full `api/search/get/web` search
+    // finds them. Both are no-login, no-encryption.
     const neteaseIdCache = new Map(); // "title|artist" -> { id, at }
     const NETEASE_ID_TTL = 30 * 60 * 1000;
     const norm = (s) => String(s || '').toLowerCase().replace(/[\s　]+/g, '').replace(/[（(].*?[)）]/g, '').trim();
@@ -376,38 +379,49 @@ module.exports = defineMelunePlugin({
       const queries = [];
       if (cleanTitle && primary) queries.push(`${cleanTitle} ${primary}`);
       if (cleanTitle) queries.push(cleanTitle);
-      try {
+      const headers = { 'User-Agent': MOBILE_UA, Referer: 'https://music.163.com/' };
+      // Two endpoints, in order: fast suggest first, then full search (handles "G.T.R.").
+      const endpoints = [
+        (q) => `https://music.163.com/api/search/suggest/web?s=${q}&limit=10`,
+        (q) => `https://music.163.com/api/search/get/web?s=${q}&type=1&offset=0&limit=30`,
+      ];
+      let bestOverall = null;
+      for (const makeUrl of endpoints) {
         for (const query of queries) {
-          const q = encodeURIComponent(query);
-          const data = await ctx.http.getJson(
-            `https://music.163.com/api/search/suggest/web?s=${q}&limit=10`,
-            { 'User-Agent': MOBILE_UA, Referer: 'https://music.163.com/' },
-            6000,
-          );
-          const list = (data && data.result && data.result.songs) || [];
-          let best = null;
-          for (const s of list) {
-            const st = norm(s.name);
-            const sa = norm((s.artists && s.artists[0] && s.artists[0].name) || s.artist);
-            let score = 0;
-            if (st === title || st.indexOf(title) === 0) score += 100;
-            else if (st.indexOf(title) >= 0 || title.indexOf(st) >= 0) score += 50;
-            if (artist && sa) {
-              if (sa === artist) score += 40;
-              else if (sa.indexOf(artist) >= 0 || artist.indexOf(sa) >= 0) score += 20;
-              else if (primary && norm(primary) === sa) score += 20;
+          try {
+            const q = encodeURIComponent(query);
+            const data = await ctx.http.getJson(makeUrl(q), headers, 6000);
+            const list = (data && data.result && data.result.songs) || [];
+            let best = null;
+            for (const s of list) {
+              const st = norm(s.name);
+              // Full-search results put all artists in `artists`; score against every
+              // artist, not just the first, so multi-artist tracks (G.T.R.) still match.
+              const artistNames = Array.isArray(s.artists)
+                ? s.artists.map((a) => norm(a && a.name)).filter(Boolean)
+                : [norm((s.artists && s.artists[0] && s.artists[0].name) || s.artist)].filter(Boolean);
+              let score = 0;
+              if (st === title || st.indexOf(title) === 0) score += 100;
+              else if (st.indexOf(title) >= 0 || title.indexOf(st) >= 0) score += 50;
+              if (artist && artistNames.length) {
+                const joined = artistNames.join('/');
+                if (artistNames.some((a) => a === artist) || joined === artist) score += 40;
+                else if (artistNames.some((a) => a && (joined.indexOf(a) >= 0 || artist.indexOf(a) >= 0 || a.indexOf(artist) >= 0))) score += 20;
+                else if (primary && artistNames.some((a) => a === norm(primary))) score += 20;
+              }
+              if (score > (best ? best.score : 0)) best = { id: s.id, score };
             }
-            if (score > (best ? best.score : 0)) best = { id: s.id, score };
-          }
-          // Only accept a confident match to avoid playing a wrong song.
-          if (best && best.score >= 50 && best.id) {
-            const id = String(best.id);
-            neteaseIdCache.set(ck, { id, at: Date.now() });
-            return id;
+            if (best && best.score > (bestOverall ? bestOverall.score : 0)) bestOverall = best;
+            // Only accept a confident match to avoid playing a wrong song.
+            if (bestOverall && bestOverall.score >= 50 && bestOverall.id) {
+              const id = String(bestOverall.id);
+              neteaseIdCache.set(ck, { id, at: Date.now() });
+              return id;
+            }
+          } catch (e) {
+            ctx.log('warn', `网易云 songid 解析失败: ${e && e.message ? e.message : String(e)}`);
           }
         }
-      } catch (e) {
-        ctx.log('warn', `网易云 songid 解析失败: ${e && e.message ? e.message : String(e)}`);
       }
       return '';
     }

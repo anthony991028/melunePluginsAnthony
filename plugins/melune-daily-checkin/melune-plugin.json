@@ -1,0 +1,24 @@
+{
+  "protocol": "melune-ext/v1",
+  "id": "melune-daily-checkin",
+  "name": "每日签到",
+  "version": "1.2.0",
+  "author": "Hayden Xue (@xhd2005)",
+  "license": "MIT",
+  "category": "account",
+  "icon": "calendar-check",
+  "featured": true,
+  "tagline": "每天一键领畅听 VIP，自动同步全月打卡日历",
+  "description": "一键完成酷狗概念版每日畅听与特权升级，自动同步云端全月打卡记录，支持多账号轮签。",
+  "entry": "index.js",
+  "sha256": "b915875c256d05a3e9553cde706a7dec91bd3cfcee968fb9ca1e8402c3111201",
+  "minAppVersion": "2.5.0",
+  "homepage": "https://github.com/xhd2005/melune-plugins/tree/main/plugins/melune-daily-checkin",
+  "permissions": [
+    "kugou.api",
+    "kugou.auth",
+    "storage",
+    "ui.panel",
+    "lifecycle.launch"
+  ]
+}

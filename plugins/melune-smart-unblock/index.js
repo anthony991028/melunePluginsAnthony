@@ -441,6 +441,7 @@ module.exports = defineMelunePlugin({
           trackKey: key,
           channel: candidate.channel,
           provider: candidate.provider,
+          ownerPluginId: 'melune-smart-unblock',
           sourcePlatform: candidate.sourcePlatform,
           externalId: candidate.externalId,
           hash: candidate.hash,
@@ -476,7 +477,10 @@ module.exports = defineMelunePlugin({
         for (const s of settled) {
           if (s.status === 'fulfilled' && Array.isArray(s.value)) merged.push(...s.value);
         }
-        return merged.sort((a, b) => b.score - a.score).slice(0, 12);
+        return merged
+          .map((c) => ({ ...c, ownerPluginId: 'melune-smart-unblock' }))
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 12);
       },
 
       resolveCandidate,

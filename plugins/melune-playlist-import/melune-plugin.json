@@ -1,0 +1,28 @@
+{
+  "protocol": "melune-ext/v1",
+  "id": "melune-playlist-import",
+  "name": "歌单导入",
+  "version": "2.0.1",
+  "author": "Hayden Xue (@xhd2005)",
+  "license": "MIT",
+  "category": "utility",
+  "icon": "playlist-add",
+  "featured": true,
+  "presentation": "page",
+  "tagline": "三步极简迁入 · 千首核对预览与单首精确替换",
+  "description": "全新三步液态玻璃导入向导：按网易云 / QQ 音乐 / 纯文本清晰切换来源，千首分页拉取与 4 路并发匹配酷狗曲库，导入前支持筛选勾选、低匹配单首替换及超限分卷写入，完成后一键直达新歌单。",
+  "entry": "index.js",
+  "sha256": "b902935220ed1aabe6257f46114a450adfc9e97b5af0520f8b11eee7879aeeb9",
+  "minAppVersion": "2.6.2",
+  "homepage": "https://github.com/xhd2005/melune-plugins/tree/main/plugins/melune-playlist-import",
+  "permissions": [
+    "storage",
+    "network",
+    "kugou.api",
+    "ui.panel"
+  ],
+  "hostPermissions": [
+    "kugou.playlist",
+    "player.control"
+  ]
+}

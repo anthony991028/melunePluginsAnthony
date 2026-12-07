@@ -344,26 +344,85 @@ module.exports = defineMelunePlugin({
       return rt;
     }
 
+    // ---- Netease songid bridge ----
+    // helloworld's `wy` platform needs a real Netease Cloud song id; melune songs only
+    // carry a KuGou hash. Netease exposes a NO-LOGIN, NO-ENCRYPTION suggest endpoint that
+    // returns song ids directly, callable via ctx.http.getJson. We resolve the id by
+    // title (+ artist) and cache it, then inject it into the LX musicInfo for `wy`.
+    // This is what makes "点网易云" actually play the correct track instead of falling
+    // back to the咪咕 keyword search (which returns DJ/cover versions).
+    const neteaseIdCache = new Map(); // "title|artist" -> { id, at }
+    const NETEASE_ID_TTL = 30 * 60 * 1000;
+    const norm = (s) => String(s || '').toLowerCase().replace(/[\s　]+/g, '').replace(/[（(].*?[)）]/g, '').trim();
+    async function resolveNeteaseId(song) {
+      const title = norm(song.title || song.name);
+      const artist = norm(song.artist || song.singer);
+      if (!title) return '';
+      const ck = `${title}|${artist}`;
+      const hit = neteaseIdCache.get(ck);
+      if (hit && Date.now() - hit.at < NETEASE_ID_TTL) return hit.id;
+      try {
+        const q = encodeURIComponent(`${song.title || song.name || ''} ${song.artist || song.singer || ''}`.trim());
+        const data = await ctx.http.getJson(
+          `https://music.163.com/api/search/suggest/web?s=${q}&limit=10`,
+          { 'User-Agent': MOBILE_UA, Referer: 'https://music.163.com/' },
+          6000,
+        );
+        const list = (data && data.result && data.result.songs) || [];
+        let best = null;
+        for (const s of list) {
+          const st = norm(s.name);
+          const sa = norm((s.artists && s.artists[0] && s.artists[0].name) || s.artist);
+          let score = 0;
+          if (st === title || st.indexOf(title) === 0) score += 100;
+          else if (st.indexOf(title) >= 0 || title.indexOf(st) >= 0) score += 50;
+          if (artist && sa) {
+            if (sa === artist) score += 40;
+            else if (sa.indexOf(artist) >= 0 || artist.indexOf(sa) >= 0) score += 20;
+          }
+          if (score > (best ? best.score : 0)) best = { id: s.id, score };
+        }
+        // Only accept a confident match to avoid playing a wrong song.
+        if (best && best.score >= 50 && best.id) {
+          const id = String(best.id);
+          neteaseIdCache.set(ck, { id, at: Date.now() });
+          return id;
+        }
+      } catch (e) {
+        ctx.log('warn', `网易云 songid 解析失败: ${e && e.message ? e.message : String(e)}`);
+      }
+      return '';
+    }
+
     // Build an LX musicInfo for a SPECIFIC source platform.
-    // Key rule: a KuGou hash is a valid ID only for the `kg` platform. Other platforms
-    // (tx/wy/kw/mg) need their OWN ids which melune does not have — so we must NOT fill
-    // hash into their id fields. Leaving ids empty lets helloworld-style scripts fall back
-    // to their `{keyword}` APIs (search by song name), which actually work.
-    function songToLxMusicInfo(song, source) {
+    // - `kg`: the KuGou hash is a real ID there, so fill the whole KuGou id family.
+    // - `wy`: inject a real Netease song id resolved via the no-login suggest endpoint.
+    // - other platforms: leave ids empty so keyword APIs can still try.
+    async function songToLxMusicInfo(song, source) {
       const info = {
         name: song.title || '', songname: song.title || '', title: song.title || '',
         artist: song.artist || '', singer: song.artist || '', album: song.album || '',
         duration: song.duration || 0,
       };
       if (source === 'kg') {
-        // KuGou ID family is only valid on the `kg` platform. Preserve every variant
-        // because helloworld's idField list differs between its APIs.
         info.hash = song.hash || '';
         info.mixSongId = song.mixSongId || '';
         info.songmid = song.songmid || info.hash;
         info.rid = song.rid || info.hash;
         info.id = song.id || info.hash;
         info.songId = song.songId || song.id || '';
+      } else if (source === 'wy') {
+        const nid = await resolveNeteaseId(song);
+        if (nid) {
+          // helloworld wy idField = ['hash','songmid','id'] (and songId on the 103 api).
+          // Fill every variant with the Netease song id so all its wy APIs can use it.
+          info.hash = nid;
+          info.songmid = nid;
+          info.id = nid;
+          info.songId = nid;
+          info.rid = nid;
+          info.musicId = nid;
+        }
       }
       return info;
     }
@@ -401,16 +460,21 @@ module.exports = defineMelunePlugin({
         const qList = Array.isArray(meta.qualitys) && meta.qualitys.length ? meta.qualitys : [lxQuality];
         const q = qList.includes(lxQuality) ? lxQuality : (qList.includes('320k') ? '320k' : qList[0]);
         if (!q) continue;
-        // Per-source musicInfo: only kg receives the KuGou hash as an ID.
-        const musicInfo = songToLxMusicInfo(song, source);
+        // Per-source musicInfo: kg gets KuGou hash, wy gets a resolved Netease song id.
+        const musicInfo = await songToLxMusicInfo(song, source);
         try {
           const result = await rt.handler({
             source, action: 'musicUrl', info: { type: q, musicInfo },
           });
-          const url = typeof result === 'string' ? result.trim() : extractUrls(result)[0];
+          let url = typeof result === 'string' ? result.trim() : extractUrls(result)[0];
           if (!isSafeUrl(url)) {
             notes.push(`${source}:无地址`);
             continue;
+          }
+          // Android 9+ blocks cleartext HTTP. Netease CDN (m7xx.music.126.net) serves
+          // the same file over HTTPS, so upgrade http->https for those hosts.
+          if (/^http:\/\//i.test(url) && /music\.126\.net/i.test(url)) {
+            url = 'https://' + url.slice(7);
           }
           if (!(await verifyReachable(url))) {
             notes.push(`${source}:验活失败`);

@@ -354,6 +354,15 @@ module.exports = defineMelunePlugin({
     const neteaseIdCache = new Map(); // "title|artist" -> { id, at }
     const NETEASE_ID_TTL = 30 * 60 * 1000;
     const norm = (s) => String(s || '').toLowerCase().replace(/[\s　]+/g, '').replace(/[（(].*?[)）]/g, '').trim();
+    // Build a SHORT, clean search query. The suggest endpoint returns 0 results when fed
+    // long composite strings like "我能找到你 (Feat. 万妮达Vinida) 谢帝 / 万妮达Vinida".
+    const cleanWord = (s) => String(s || '')
+      .replace(/[（(][^)）]*[)）]/g, ' ')
+      .replace(/\bfeat\.?\b[\s\S]*$/i, ' ')
+      .replace(/[/\、&＆|;,，]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const firstArtist = (s) => cleanWord(s).split(' ').filter(Boolean)[0] || '';
     async function resolveNeteaseId(song) {
       const title = norm(song.title || song.name);
       const artist = norm(song.artist || song.singer);
@@ -361,32 +370,40 @@ module.exports = defineMelunePlugin({
       const ck = `${title}|${artist}`;
       const hit = neteaseIdCache.get(ck);
       if (hit && Date.now() - hit.at < NETEASE_ID_TTL) return hit.id;
+      const cleanTitle = cleanWord(song.title || song.name);
+      const primary = firstArtist(song.artist || song.singer);
+      const queries = [];
+      if (cleanTitle && primary) queries.push(`${cleanTitle} ${primary}`);
+      if (cleanTitle) queries.push(cleanTitle);
       try {
-        const q = encodeURIComponent(`${song.title || song.name || ''} ${song.artist || song.singer || ''}`.trim());
-        const data = await ctx.http.getJson(
-          `https://music.163.com/api/search/suggest/web?s=${q}&limit=10`,
-          { 'User-Agent': MOBILE_UA, Referer: 'https://music.163.com/' },
-          6000,
-        );
-        const list = (data && data.result && data.result.songs) || [];
-        let best = null;
-        for (const s of list) {
-          const st = norm(s.name);
-          const sa = norm((s.artists && s.artists[0] && s.artists[0].name) || s.artist);
-          let score = 0;
-          if (st === title || st.indexOf(title) === 0) score += 100;
-          else if (st.indexOf(title) >= 0 || title.indexOf(st) >= 0) score += 50;
-          if (artist && sa) {
-            if (sa === artist) score += 40;
-            else if (sa.indexOf(artist) >= 0 || artist.indexOf(sa) >= 0) score += 20;
+        for (const query of queries) {
+          const q = encodeURIComponent(query);
+          const data = await ctx.http.getJson(
+            `https://music.163.com/api/search/suggest/web?s=${q}&limit=10`,
+            { 'User-Agent': MOBILE_UA, Referer: 'https://music.163.com/' },
+            6000,
+          );
+          const list = (data && data.result && data.result.songs) || [];
+          let best = null;
+          for (const s of list) {
+            const st = norm(s.name);
+            const sa = norm((s.artists && s.artists[0] && s.artists[0].name) || s.artist);
+            let score = 0;
+            if (st === title || st.indexOf(title) === 0) score += 100;
+            else if (st.indexOf(title) >= 0 || title.indexOf(st) >= 0) score += 50;
+            if (artist && sa) {
+              if (sa === artist) score += 40;
+              else if (sa.indexOf(artist) >= 0 || artist.indexOf(sa) >= 0) score += 20;
+              else if (primary && norm(primary) === sa) score += 20;
+            }
+            if (score > (best ? best.score : 0)) best = { id: s.id, score };
           }
-          if (score > (best ? best.score : 0)) best = { id: s.id, score };
-        }
-        // Only accept a confident match to avoid playing a wrong song.
-        if (best && best.score >= 50 && best.id) {
-          const id = String(best.id);
-          neteaseIdCache.set(ck, { id, at: Date.now() });
-          return id;
+          // Only accept a confident match to avoid playing a wrong song.
+          if (best && best.score >= 50 && best.id) {
+            const id = String(best.id);
+            neteaseIdCache.set(ck, { id, at: Date.now() });
+            return id;
+          }
         }
       } catch (e) {
         ctx.log('warn', `网易云 songid 解析失败: ${e && e.message ? e.message : String(e)}`);

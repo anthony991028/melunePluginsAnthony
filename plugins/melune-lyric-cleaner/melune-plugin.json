@@ -1,0 +1,22 @@
+{
+  "protocol": "melune-ext/v1",
+  "id": "melune-lyric-cleaner",
+  "name": "歌词净化",
+  "version": "1.2.0",
+  "author": "Hayden Xue (@xhd2005)",
+  "license": "MIT",
+  "category": "lyrics",
+  "icon": "wand",
+  "featured": false,
+  "tagline": "自动剔除作词作曲与平台水印，还原纯净歌词",
+  "description": "自动清除歌词首尾的作词、作曲、编曲、混音与平台版权声明行，让歌词页更干净专注。",
+  "entry": "index.js",
+  "sha256": "fcb6fb22f9e0fa92385a91a8994bbf5915dd4567e7bb03c868d5eb099d6f8f7e",
+  "minAppVersion": "2.5.0",
+  "homepage": "https://github.com/xhd2005/melune-plugins/tree/main/plugins/melune-lyric-cleaner",
+  "permissions": [
+    "storage",
+    "lyric.filter",
+    "ui.panel"
+  ]
+}

@@ -10,9 +10,9 @@
   "featured": true,
   "presentation": "sheet",
   "tagline": "灰歌与试听自动匹配四通道完整高清音源",
-  "description": "遇到版权灰歌或 60 秒试听时，自动并行检索酷我 320k、酷狗同曲异版、JOOX 与 B 站音频并支持单曲锁定。",
+  "description": "遇到版权灰歌或 60 秒试听时，自动并行检索酷我 320k、酷狗同曲异版、JOOX 与 B 站音频并支持单曲锁定。同版本热修：为候选与锁定补充插件归属，避免与「音源管理」互相抢占试听/锁定结果。",
   "entry": "index.js",
-  "sha256": "206cf35cfcd8295d4ca57474e82fe6f55ef63d0789f12052d9cf611bfe2d2ae0",
+  "sha256": "a087976c0232affc54230c588e97a1f058c8a265d66fde8e2d669fdc586283bd",
   "minAppVersion": "2.5.0",
   "homepage": "https://github.com/xhd2005/melune-plugins/tree/main/plugins/melune-smart-unblock",
   "permissions": [

@@ -1,0 +1,23 @@
+{
+  "protocol": "melune-ext/v1",
+  "id": "melune-custom-source",
+  "name": "自定义音源",
+  "version": "1.0.0",
+  "author": "Chen Gong",
+  "license": "MIT",
+  "category": "audio",
+  "icon": "puzzle",
+  "featured": false,
+  "tagline": "导入自定义音源配置，灰曲与试听自动换可播放地址",
+  "description": "导入 JSON 音源配置（声明搜索与解析接口），在酷狗官方源失败或仅试听时按配置跨平台寻找完整播放地址，支持连通性测试与单曲锁定。仅替换播放地址，主页推荐与搜索仍来自酷狗。",
+  "entry": "index.js",
+  "sha256": "52f9121cc6a4e4e02a5896855c4e0b5fbb4e644f0647d42d101ca924b459922c",
+  "minAppVersion": "2.5.0",
+  "homepage": "https://github.com/xhd2005/melune-plugins/tree/main/plugins/melune-custom-source",
+  "permissions": [
+    "network",
+    "storage",
+    "audio.resolver",
+    "ui.panel"
+  ]
+}

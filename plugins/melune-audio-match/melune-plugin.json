@@ -1,0 +1,25 @@
+{
+  "protocol": "melune-ext/v1",
+  "id": "melune-audio-match",
+  "name": "听歌识曲",
+  "version": "2.0.1",
+  "author": "MELUNE Official",
+  "license": "MIT",
+  "category": "utility",
+  "icon": "wave-sine",
+  "featured": true,
+  "presentation": "sheet",
+  "entrySurface": "none",
+  "tagline": "常驻可控识曲悬浮球 · 单击即识 / 双击回应用 / 长按防误关",
+  "description": "启用后在搜索栏右侧提供听歌识曲入口，并支持开启常驻可控悬浮球：待机零占麦吸附屏边，单击随时开始/停止识曲，双击或点返回直达应用识曲页，长按弹出轻确认气泡防误关，识别后一键播放或收藏。",
+  "entry": "index.js",
+  "sha256": "bc45b5380cd43ff71807ebd67040cf33d1a37fbc7e7b1d513682fa15990c2082",
+  "minAppVersion": "2.7.2-beta.4",
+  "homepage": "https://github.com/xhd2005/melune-plugins/tree/main/plugins/melune-audio-match",
+  "permissions": [
+    "storage",
+    "kugou.api",
+    "ui.panel",
+    "player.control"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "protocol": "melune-ext/v1",
+  "id": "melune-folia",
+  "name": "封面视界",
+  "version": "3.1.0",
+  "author": "Hayden Xue (@xhd2005)",
+  "license": "MIT",
+  "category": "utility",
+  "icon": "layout-grid",
+  "featured": true,
+  "presentation": "sheet",
+  "tagline": "完整视觉舞台包：竖版封面视界 + 横屏沉浸台 / 2×2 矩阵 / 3D 封面墙",
+  "description": "全面承接竖版「封面视界」（Apple Watch 蜂窝歌手簇 + 290ms 弹簧切换）与横屏三大舞台引擎（沉浸工作台、2×2 封面矩阵、零闪烁 3D 封面墙）；停用即回归纯净竖屏播放器。",
+  "entry": "index.js",
+  "sha256": "7a17fdfe5b28eed2eaf00298bb46442264bf6762e47a566c7f4f74c0c87406f8",
+  "minAppVersion": "2.7.0-beta.3",
+  "homepage": "https://github.com/xhd2005/melune-plugins/tree/main/plugins/melune-folia",
+  "permissions": [
+    "storage",
+    "ui.panel",
+    "landscape.stage"
+  ]
+}

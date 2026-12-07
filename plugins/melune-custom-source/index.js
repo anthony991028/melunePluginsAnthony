@@ -24,7 +24,9 @@ module.exports = defineMelunePlugin({
     //     "body": { "kw": "{keyword}" },                    // only for POST
     //     "listPath": "data.songs",                         // dot path to array in JSON
     //     "fields": { "id":"id", "title":"title", "artist":"artist", "album":"album",
-    //                 "duration":"duration", "cover":"cover", "url":"url" }
+    //                 "duration":"duration", "cover":"cover", "url":"url" },
+    //     "passthrough": true            // optional: skip search, use KuGou song hash/id directly
+    //                                    // (for LX-style sources that only resolve playable URL)
     //   },
     //   "resolve": {
     //     "url": "https://api.x.com/url?id={id}&br={quality}",  // {id} {quality} {title} {artist}
@@ -37,7 +39,7 @@ module.exports = defineMelunePlugin({
     // }
 
     let sources = [];
-    let prefs = { autoFallback: true, maxCandidates: 8, verifyUrl: true };
+    let prefs = { autoFallback: true, preferCustom: false, maxCandidates: 8, verifyUrl: true };
     let pinnedMap = {};
     let phase = 'idle'; // idle | testing
     let testResult = '';
@@ -270,7 +272,41 @@ module.exports = defineMelunePlugin({
     async function searchWithSource(source, song, quality) {
       if (!source.enabled) return [];
       const searchCfg = source.search;
-      if (!searchCfg || !searchCfg.url) return [];
+      if (!searchCfg) return [];
+
+      // Passthrough mode: no search API. Use the incoming KuGou Song identity as candidate id.
+      // Useful for LX-style sources whose API only resolves a playable URL from hash/id.
+      if (searchCfg.passthrough) {
+        const idFields = Array.isArray(searchCfg.idFields) && searchCfg.idFields.length
+          ? searchCfg.idFields
+          : ['hash', 'mixSongId', 'id', 'albumId'];
+        let externalId = '';
+        for (const f of idFields) {
+          const v = song[f];
+          if (v != null && String(v).trim()) {
+            externalId = String(v).trim();
+            break;
+          }
+        }
+        if (!externalId) return [];
+        const cand = {
+          id: `${source.id}:${externalId}`,
+          channel: 'external',
+          channelLabel: source.name || source.id,
+          provider: 'custom',
+          sourcePlatform: source.id,
+          externalId,
+          title: song.title || '',
+          artist: song.artist || '',
+          album: song.album || '',
+          duration: song.duration || 0,
+          quality: '320',
+          score: 1,
+        };
+        return [cand];
+      }
+
+      if (!searchCfg.url) return [];
       const fields = searchCfg.fields || {};
       const vars = {
         keyword: `${song.title || ''} ${song.artist || ''}`.trim(),
@@ -386,7 +422,23 @@ module.exports = defineMelunePlugin({
       label: '自定义音源',
 
       async getPinned(song) {
-        return pinnedMap[getTrackKey(song)] || null;
+        const real = pinnedMap[getTrackKey(song)];
+        if (real) return real;
+        // Priority mode: report a virtual pin so the host asks this resolver BEFORE KuGou.
+        // If resolveFallback later returns null, the host falls back to official KuGou normally.
+        if (prefs.preferCustom && sources.some((s) => s.enabled)) {
+          return {
+            trackKey: getTrackKey(song),
+            channel: 'external',
+            provider: 'custom',
+            title: song.title || '',
+            artist: song.artist || '',
+            quality: '320',
+            url: '',
+            urlCachedAt: 0,
+          };
+        }
+        return null;
       },
 
       async pin(song, candidate, resolvedUrl, headers) {
@@ -418,7 +470,7 @@ module.exports = defineMelunePlugin({
       },
 
       async searchCandidates(song, quality) {
-        const active = sources.filter((s) => s.enabled && s.search && s.search.url);
+        const active = sources.filter((s) => s.enabled && s.search && (s.search.passthrough || s.search.url));
         if (!active.length) return [];
         const settled = await Promise.allSettled(active.map((s) => searchWithSource(s, song, quality)));
         const merged = [];
@@ -446,7 +498,7 @@ module.exports = defineMelunePlugin({
             return { url: pinned.url, quality: pinned.quality, sourceTag: formatTag(pinned), headers: pinned.headers };
           }
         }
-        if (!prefs.autoFallback) return null;
+        if (!prefs.autoFallback && !prefs.preferCustom) return null;
 
         const candidates = await Promise.allSettled(
           sources.filter((s) => s.enabled).map((s) => searchWithSource(s, song, quality)),
@@ -482,15 +534,24 @@ module.exports = defineMelunePlugin({
         blocks.push({
           type: 'notice',
           tone: 'info',
-          title: '作用范围',
-          text: '本插件只在酷狗官方源失败（灰曲 / 60 秒试听）时接管播放地址；主页推荐、搜索和歌单仍来自酷狗，不会变成网易云。',
+          title: '音源管理',
+          text: '导入并管理自定义音源。注意：主页推荐、搜索和歌单仍来自酷狗；本插件只接管播放地址（音源解析），不会把 App 变成网易云客户端。',
+        });
+
+        blocks.push({
+          type: 'toggle',
+          id: 'toggle_prefer',
+          label: '音源优先（导入源先用）',
+          sub: '开启后每首歌优先尝试下方导入音源，失败再回退酷狗官方；关闭则只在灰曲/试听时换源',
+          value: Boolean(prefs.preferCustom),
+          action: 'toggle_prefer',
         });
 
         blocks.push({
           type: 'toggle',
           id: 'toggle_auto',
           label: '灰曲自动换源',
-          sub: '开启后酷狗失败时自动按下方音源顺序寻找可播放地址',
+          sub: '酷狗官方失败或仅试听时，自动按下方音源顺序寻找可播放地址',
           value: Boolean(prefs.autoFallback),
           action: 'toggle_auto',
         });
@@ -506,10 +567,11 @@ module.exports = defineMelunePlugin({
         if (sources.length) {
           for (const s of sources) {
             const host = (() => {
+              const u = (s.resolve && s.resolve.url) || s.search.url || '';
               try {
-                return new URL(s.search.url).host;
+                return new URL(u).host;
               } catch {
-                return s.search.url;
+                return u || '直通模式';
               }
             })();
             blocks.push({
@@ -606,17 +668,21 @@ module.exports = defineMelunePlugin({
         }
 
         return {
-          subtitle: '自定义音源 · 灰曲换源（主页与搜索仍走酷狗）',
+          subtitle: '音源管理 · 可设导入源优先（主页与搜索仍走酷狗）',
           sections: [
-            { title: '运行设置', blocks: blocks.slice(0, 2) },
-            { title: '已导入音源', blocks: blocks.slice(2, 2 + (sources.length ? sources.length : 1)) },
-            { title: '导入与测试', blocks: blocks.slice(2 + (sources.length ? sources.length : 1)) },
+            { title: '运行设置', blocks: blocks.slice(0, 3) },
+            { title: '已导入音源', blocks: blocks.slice(3, 3 + (sources.length ? sources.length : 1)) },
+            { title: '导入与测试', blocks: blocks.slice(3 + (sources.length ? sources.length : 1)) },
           ],
         };
       },
 
       async onAction(action, payload) {
-        if (action === 'toggle_auto') {
+        if (action === 'toggle_prefer') {
+          prefs = { ...prefs, preferCustom: !prefs.preferCustom };
+          await ctx.storage.set(PREFS_KEY, prefs);
+          ctx.ui.toast(prefs.preferCustom ? '已开启音源优先：每首歌先试导入源' : '已关闭音源优先：仅在灰曲时换源');
+        } else if (action === 'toggle_auto') {
           prefs = { ...prefs, autoFallback: !prefs.autoFallback };
           await ctx.storage.set(PREFS_KEY, prefs);
         } else if (action === 'toggle_verify') {
@@ -647,7 +713,7 @@ module.exports = defineMelunePlugin({
               skipped += 1;
               continue;
             }
-            if (!raw.search || !isSafeUrl(raw.search.url)) {
+            if (!raw.search || (!raw.search.passthrough && !isSafeUrl(raw.search.url))) {
               skipped += 1;
               continue;
             }
@@ -656,7 +722,9 @@ module.exports = defineMelunePlugin({
               name: String(raw.name || id).slice(0, 24),
               enabled: raw.enabled !== false,
               search: {
-                url: String(raw.search.url),
+                passthrough: Boolean(raw.search.passthrough),
+                idFields: Array.isArray(raw.search.idFields) ? raw.search.idFields : undefined,
+                url: String(raw.search.url || ''),
                 method: String(raw.search.method || 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET',
                 headers: raw.search.headers && typeof raw.search.headers === 'object' ? raw.search.headers : {},
                 body: raw.search.body,

@@ -21,6 +21,7 @@ module.exports = defineMelunePlugin({
     let pinnedMap = {};
     let phase = 'idle';
     let testResult = '';
+    let qualityProbeResult = '';
     let lastDiag = '';
     const lxRuntimes = new Map(); // scriptId -> { code, handler, sources }
     const resolveMetaById = new Map(); // candidate.id -> { platform, sourceTag }
@@ -525,6 +526,78 @@ module.exports = defineMelunePlugin({
       return null;
     }
 
+    // Detect the real audio format of a URL from its path / content-type.
+    function detectAudioFormat(url, contentType) {
+      const path = String(url || '').split(/[?#]/)[0].toLowerCase();
+      if (/\.flac$/.test(path)) return 'FLAC 无损';
+      if (/\.(m4a|aac)$/.test(path)) return 'M4A/AAC';
+      if (/\.mp3$/.test(path)) return 'MP3';
+      if (/\.(wav|ape|alac|dsf)$/.test(path)) return '无损';
+      const ct = String(contentType || '').toLowerCase();
+      if (/flac|x-flac/.test(ct)) return 'FLAC 无损';
+      if (/mpeg|mp3/.test(ct)) return 'MP3';
+      if (/mp4|m4a|aac/.test(ct)) return 'M4A/AAC';
+      return '音频';
+    }
+
+    // Probe every quality tier a script declares and report what each one ACTUALLY
+    // returns (format, file size, boolean lossless). helloworld internally falls back
+    // (e.g. flac -> 320k) when a tier is unavailable, so we inspect the returned URL
+    // rather than trusting the requested tier.
+    async function probeQualities(script, song) {
+      const rt = ensureRuntime(script);
+      const lines = [];
+      if (!rt.handler) return [`${script.name}：未注册处理器`];
+      const platforms = allowedLxPlatforms(rt.sources);
+      if (!platforms.length) return [`${script.name}：无可用平台（仅网易云模式下该脚本不含 wy）`];
+      for (const source of platforms) {
+        const meta = (rt.sources || {})[source] || {};
+        lines.push(`${script.name} · ${meta.name || source}`);
+        const declared = Array.isArray(meta.qualitys) && meta.qualitys.length
+          ? meta.qualitys
+          : ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master'];
+        // Probe all common tiers so the user sees the full range, not just declared ones.
+        const tiers = Array.from(new Set([
+          ...['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master'],
+          ...declared,
+        ]));
+        const musicInfo = await songToLxMusicInfo(song, source);
+        for (const q of tiers) {
+          try {
+            const result = await rt.handler({
+              source, action: 'musicUrl', info: { type: q, musicInfo },
+            });
+            let url = typeof result === 'string' ? result.trim() : extractUrls(result)[0];
+            if (!isSafeUrl(url)) { lines.push(`  ${q}：✗ 无地址`); continue; }
+            if (/^http:\/\//i.test(url) && /music\.126\.net/i.test(url)) url = `https://${url.slice(7)}`;
+            // Range request to learn the true format + total size (without downloading).
+            let bytes = 0;
+            let ct = '';
+            try {
+              const head = await ctx.http.request({
+                method: 'GET', url,
+                headers: { 'User-Agent': MOBILE_UA, Range: 'bytes=0-0' },
+                connectTimeoutMs: 3500, readTimeoutMs: 4500, followRedirects: true,
+              });
+              ct = String((head.headers && head.headers['content-type']) || '');
+              const cr = String((head.headers && head.headers['content-range']) || '');
+              const m = /\/(\d+)\s*$/.exec(cr);
+              if (m) bytes = Number(m[1]);
+              else if (head.headers && head.headers['content-length']) bytes = Number(head.headers['content-length']);
+            } catch { /* format still detectable from URL */ }
+            const fmt = detectAudioFormat(url, ct);
+            const lossless = /无损|flac/i.test(fmt);
+            const sizeMb = bytes > 0 ? `${(bytes / 1048576).toFixed(1)}MB` : '';
+            lines.push(`  ${q} → ${fmt}${sizeMb ? ` · ${sizeMb}` : ''}${lossless ? '  ✔可听无损' : ''}`);
+          } catch (e) {
+            const msg = String((e && e.message) || e).replace(/\s+/g, ' ').slice(0, 60);
+            lines.push(`  ${q}：✗ ${msg}`);
+          }
+        }
+      }
+      return lines;
+    }
+
     // ================= v1 JSON CONFIG MODE =================
     async function httpFetch(spec, vars) {
       if (!spec || typeof spec !== 'object') return null;
@@ -924,6 +997,11 @@ module.exports = defineMelunePlugin({
             placeholder: '例如：银河快递 异心引力', value: '', submitLabel: '测试换源', action: 'test_search',
           },
           {
+            type: 'text-input', id: 'probeQuery', label: '音质探测（看此音源各档位实际返回什么）',
+            placeholder: '例如：银河快递 异心引力', value: '', submitLabel: '探测音质', action: 'probe_quality',
+            hint: '逐个请求 128k/320k/flac/Hi-Res 等档位，显示实际返回的格式与文件大小；helloworld 无 VIP 也能出无损。',
+          },
+          {
             type: 'collapsible', id: 'legacy_import', title: '高级：JSON 配置导入',
             summary: '兼容模式，一般用户无需使用', defaultOpen: false,
             blocks: [
@@ -933,6 +1011,11 @@ module.exports = defineMelunePlugin({
           },
         ];
         if (testResult) importBlocks.push({ type: 'notice', tone: 'info', text: testResult });
+        if (qualityProbeResult) {
+          importBlocks.push({
+            type: 'notice', tone: 'success', title: '音质探测结果', text: qualityProbeResult,
+          });
+        }
         if (lastDiag) {
           importBlocks.push({
             type: 'notice',
@@ -1081,6 +1164,27 @@ module.exports = defineMelunePlugin({
           }
           testResult = lines.length ? lines.join('；') : '没有已启用的音源可测试';
           phase = 'idle'; ctx.ui.refreshPanel(); ctx.ui.toast('测试完成');
+        } else if (action === 'probe_quality' && value) {
+          qualityProbeResult = '正在探测各音质档位（可能需要 10–30 秒）…';
+          ctx.ui.refreshPanel();
+          const parts = value.split(/\s+/).filter(Boolean);
+          const probeSong = {
+            title: parts[parts.length - 1] || value,
+            artist: parts.length > 1 ? parts[0] : '',
+            album: '', duration: 0, hash: '', mixSongId: 0, id: '',
+          };
+          const out = [];
+          for (const script of lxScripts.filter((s) => s.enabled)) {
+            try { out.push(...await probeQualities(script, probeSong)); }
+            catch (e) { out.push(`${script.name}：探测异常 ${String(e && e.message || e).slice(0, 30)}`); }
+          }
+          for (const s of sources.filter((x) => x.enabled)) {
+            out.push(`${s.name}：JSON 配置源不提供音质探测`);
+          }
+          qualityProbeResult = out.length
+            ? out.join('\n')
+            : '没有已启用的 LX 音源可探测（JSON 配置源不支持）';
+          ctx.ui.refreshPanel(); ctx.ui.toast('音质探测完成');
         } else if (action === 'clear_pins') {
           pinnedMap = {};
           await ctx.storage.set(PINNED_KEY, pinnedMap);

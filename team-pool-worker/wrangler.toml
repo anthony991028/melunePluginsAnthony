@@ -1,0 +1,8 @@
+name = "melune-team-pool-worker"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# Optional KV namespace for persistent multi-PoP pool storage:
+# [[kv_namespaces]]
+# binding = "TEAM_POOL_KV"
+# id = "<your-kv-namespace-id>"

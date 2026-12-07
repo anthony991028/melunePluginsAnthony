@@ -23,6 +23,7 @@ module.exports = defineMelunePlugin({
     let testResult = '';
     let lastDiag = '';
     const lxRuntimes = new Map(); // scriptId -> { code, handler, sources }
+    const resolveMetaById = new Map(); // candidate.id -> { platform, sourceTag }
 
     // ---------- persistence ----------
     try {
@@ -416,7 +417,11 @@ module.exports = defineMelunePlugin({
             continue;
           }
           lastDiag = `成功：${script.name} / ${meta.name || source} / ${q}`;
-          return { url, quality: parseQuality(q), sourceTag: `音源管理 · ${meta.name || source}` };
+          return {
+            url, quality: parseQuality(q),
+            sourceTag: `音源管理 · ${meta.name || source}`,
+            platform: source,
+          };
         } catch (e) {
           const msg = e && e.message ? e.message : String(e);
           const detail = String(msg).replace(/\s+/g, ' ').slice(0, 90);
@@ -467,7 +472,8 @@ module.exports = defineMelunePlugin({
         if (!externalId) return [];
         return [{
           id: `${source.id}:${externalId}`, channel: 'external', channelLabel: source.name || source.id,
-          provider: 'custom', sourcePlatform: source.id, externalId,
+          provider: 'custom', ownerPluginId: 'melune-custom-source',
+          sourcePlatform: source.id, externalId,
           title: song.title || '', artist: song.artist || '', album: song.album || '',
           duration: song.duration || 0, quality: '320', score: 1,
         }];
@@ -506,7 +512,8 @@ module.exports = defineMelunePlugin({
         if ((!id && !directUrl) || !title) continue;
         const cand = {
           id: `${source.id}:${id || normalizeText(title)}`, channel: 'external',
-          channelLabel: source.name || source.id, provider: 'custom', sourcePlatform: source.id,
+          channelLabel: source.name || source.id, provider: 'custom',
+          ownerPluginId: 'melune-custom-source', sourcePlatform: source.id,
           externalId: id, title, artist, album, duration, quality: '320', score: 0,
           url: isSafeUrl(directUrl) ? directUrl : undefined,
         };
@@ -551,6 +558,7 @@ module.exports = defineMelunePlugin({
         if (prefs.preferCustom && (lxScripts.some((s) => s.enabled) || sources.some((s) => s.enabled))) {
           return {
             trackKey: getTrackKey(song), channel: 'external', provider: 'custom',
+            ownerPluginId: 'melune-custom-source',
             title: song.title || '', artist: song.artist || '', quality: '320', url: '', urlCachedAt: 0,
           };
         }
@@ -558,9 +566,15 @@ module.exports = defineMelunePlugin({
       },
       async pin(song, candidate, resolvedUrl, headers) {
         const key = getTrackKey(song);
+        const meta = resolveMetaById.get(candidate.id);
+        const sp = String(candidate.sourcePlatform || '');
+        const realPlatform = meta && meta.platform
+          ? `lx:${String(sp).split(':')[1] || ''}:${meta.platform}`
+          : candidate.sourcePlatform;
         pinnedMap[key] = {
           trackKey: key, channel: 'external', provider: 'custom',
-          sourcePlatform: candidate.sourcePlatform, externalId: candidate.externalId,
+          ownerPluginId: 'melune-custom-source',
+          sourcePlatform: realPlatform, externalId: candidate.externalId,
           title: candidate.title, artist: candidate.artist, quality: candidate.quality || '320',
           url: resolvedUrl, headers: headers || candidate.headers, urlCachedAt: Date.now(),
         };
@@ -593,18 +607,28 @@ module.exports = defineMelunePlugin({
             id: song.id || '', songmid: song.songmid || '', rid: song.rid || '',
             songId: song.songId || song.id || '',
           };
+          const common = {
+            channel: 'external', provider: 'custom', ownerPluginId: 'melune-custom-source',
+            // Carry the original KuGou identity so a candidate tap can reconstruct the song.
+            externalId: JSON.stringify(identity), hash: identity.hash || undefined,
+            title: song.title || '', artist: song.artist || '',
+            album: song.album || '', duration: song.duration || 0,
+            quality: '320',
+          };
+          // Explicit auto candidate: the ONLY option allowed to try multiple platforms.
+          merged.push({
+            ...common,
+            id: `lx:${script.id}:auto`, channelLabel: '音源管理 · 自动选源',
+            sourcePlatform: `lx:${script.id}:auto`, score: 0.9,
+          });
           for (const plat of plats) {
             const meta = rt.sources[plat] || {};
             merged.push({
+              ...common,
               id: `lx:${script.id}:${plat}`,
-              channel: 'external', channelLabel: `音源管理 · ${meta.name || plat}`,
-              provider: 'custom', sourcePlatform: `lx:${script.id}:${plat}`,
-              // Carry the original KuGou identity in externalId so a candidate tap can
-              // reconstruct the exact song. The sheet used to receive an empty object.
-              externalId: JSON.stringify(identity), hash: identity.hash || undefined,
-              title: song.title || '', artist: song.artist || '',
-              album: song.album || '', duration: song.duration || 0,
-              quality: '320', score: 0.85,
+              channelLabel: `音源管理 · ${meta.name || plat}`,
+              sourcePlatform: `lx:${script.id}:${plat}`,
+              score: 0.85,
             });
           }
         }
@@ -639,20 +663,17 @@ module.exports = defineMelunePlugin({
             rid: identity.rid || '',
             songId: identity.songId || identity.id || '',
           };
-          let res = await lxResolve(script, song, quality, plat);
-          if (!res) {
-            // A single platform can be temporarily dead. Keep the UX useful by trying
-            // the remaining platforms of the same imported script before giving up.
-            const rt = ensureRuntime(script);
-            const others = Object.keys(rt.sources || {}).filter((key) => {
-              if (key === plat || key === 'local') return false;
-              const meta = rt.sources[key] || {};
-              return (Array.isArray(meta.qualitys) && meta.qualitys.length) || (meta.actions || []).includes('musicUrl');
+          // Strict platform selection: choosing 网易云 must only use 网易云.
+          // Multi-platform fallback is opt-in via the explicit "自动选源" candidate.
+          const isAuto = plat === 'auto';
+          const res = await lxResolve(script, song, quality, isAuto ? undefined : plat);
+          if (res) {
+            resolveMetaById.set(cand.id, {
+              platform: res.platform || (isAuto ? 'auto' : plat),
+              sourceTag: res.sourceTag,
             });
-            for (const other of others) {
-              res = await lxResolve(script, song, quality, other);
-              if (res) break;
-            }
+          } else {
+            resolveMetaById.delete(cand.id);
           }
           ctx.ui.refreshPanel();
           return res;
@@ -727,7 +748,7 @@ module.exports = defineMelunePlugin({
         const controlBlocks = [
           {
             type: 'notice', tone: 'info', title: '音源管理',
-            text: '导入 LX Music 风格脚本（.js）直接作为音源使用。主页推荐、搜索和歌单仍来自酷狗；本插件只接管播放地址。',
+            text: '导入 LX Music 风格脚本（.js）直接作为音源使用。候选里点具体平台只走该平台；需要跨平台尝试时点「自动选源」。本插件只接管播放地址。',
           },
           {
             type: 'toggle', id: 'toggle_prefer', label: '音源优先（导入源先用）',
